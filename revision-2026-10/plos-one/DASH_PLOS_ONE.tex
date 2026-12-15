@@ -1,0 +1,126 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[margin=25mm]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern,booktabs,amsmath,xurl,lineno,setspace}
+\usepackage[hidelinks]{hyperref}
+\setlength{\emergencystretch}{2em}
+\setlength{\parindent}{1em}
+\title{The latency cost of redundant window retrieval in streaming inference with Redis}
+\author{Seonwoo Kim and V. L. Raju Chinthalapati$^{*}$\\
+\small School of Computing, Goldsmiths, University of London, London, United Kingdom\\
+\small $^{*}$Correspondence: v.chinthalapati@gold.ac.uk}
+\date{}
+\begin{document}
+\maketitle
+\noindent Short title: Window retrieval costs in streaming inference
+\doublespacing
+\linenumbers
+\begin{abstract}
+A streaming service may retain recent feature vectors for other consumers even when its classifier needs only the current vector. We measured the cost of retrieving that history during inference. Two paths updated the same Redis list. One passed the current vector directly to the classifier. The other fetched and decoded the list before selecting the same vector. We replayed market data with a single client and local Redis, using five paired repeats per condition. In the two original XGBoost environments, avoiding retrieval reduced the mean of repeat-level median latencies by 0.206--0.325 ms across four conditions. The median paired ratio of 99th-percentile latencies (retrieval divided by direct use) ranged from 0.89 to 1.43. With one resident stream, the direction differed between environments. Four additional runs with three classifier families reproduced the median advantage in all 120 paired repeats. In a separate window sweep, the mean difference in state-access time rose from 0.174 ms for 10 vectors to 0.381 ms for 120. These measurements quantify the combined cost of an extra command, data transfer and client processing. They cannot identify the cost of each component. Avoiding a redundant read consistently improved median latency under these conditions, while its effect on the tail varied.
+\end{abstract}
+
+\section*{Introduction}
+Windowed stream processors retain recent observations to support operations over time \cite{flink,dataflow}. A prediction service may instead receive a complete feature vector from an upstream computation \cite{clipper}. The distinction matters when a service does both jobs. For example, a writer may publish the last 30 vectors for inspection while a classifier scores the vector that the writer already holds. A generic interface that always reconstructs the window adds work to this prediction.
+
+The direction of the extra work is predictable. Its magnitude relative to inference time and its effect on slow requests are less clear. Tail latency can respond differently from typical latency \cite{tail}. A comparison with a purely local service also removes the external write, confounding the benefit of avoiding retrieval with the cost of maintaining shared state. We therefore keep the writer and stored representation fixed. We compare paths within each repeat of the same replay schedule. This complements benchmarks that vary offered load or deployment size \cite{theodolite}.
+
+We ask how retrieval changes the median and 99th percentile of request latency, how the state-access difference varies with window length, and whether the observed directions persist across classifier families and measurement occasions. We use the DASH implementation as an experimental platform. The comparison applies only when the caller already holds the required vector and can use it without consulting the store for a newer value.
+
+\section*{Materials and methods}
+\subsection*{Request paths and timing boundary}
+Each input consists of six precomputed single-precision features from populated one-second BTCUSDT trade intervals. They describe returns, volatility, order flow, imbalance, volume and trade count. Stage 1 scores whether a price shock is likely. If its score reaches a frozen threshold, Stage 2 classifies the direction. Otherwise the output is the normal class. Both stages consume just the current vector. Historical observations enter upstream feature computation.
+
+\textbf{Direct use (A).} A Redis Lua script pushes the current vector onto a list, trims it to at most $W$ entries and returns the length atomically. The caller passes its local copy of the vector to the classifier.
+
+\textbf{Window retrieval (B1).} After the identical update, the caller sends a separate \texttt{LRANGE} command, decodes and stacks the returned vectors and selects the current vector for inference. B1 is a deliberately redundant control. We have no estimate of how common this design is in deployed systems.
+
+\textbf{Local reference (B2).} The client slices the replay array, computes and discards window statistics and scores the current vector. B2 provides a check for variability without Redis. It does not maintain an externally readable list.
+
+The client measures wall time with \texttt{perf\_counter\_ns} inside \texttt{process\_tick}, from a prepared vector to a returned label. This includes state access and inference. Ingestion, feature generation, archival writes and delivery are outside the timer. The state interval covers the update in A, the update and retrieval through materialisation in B1, and local recomputation in B2.
+
+\subsection*{Frozen workloads and temporal separation}
+The classifiers serve as fixed computational workloads. Their reconstructed training period (22--25 February 2026) follows both replay periods. The archived training procedure fits its scaler on training rows and leaves a 30-row gap before validation to match the forward label horizon. Validation informed threshold selection and XGBoost early stopping. A separate evaluation script labelled a subset of that same validation period as test data. We exclude those performance estimates. An off-by-one error in the original threshold search also makes the stored thresholds unsuitable as evidence of optimality. We keep them unchanged across paths to reproduce the measured workload. S1 File documents the split and defect. No prospective accuracy or future gate frequency is estimated.
+
+\subsection*{Replay protocol}
+The original comparison used XGBoost and $W=30$ on 74,855 populated rows from 75 files spanning 23 January to 11 February 2026. The cloud container had two logical CPUs (Intel Xeon), Python 3.13.15 and Redis 7.0.15. The laptop ran WSL2 on an Intel Core 5 210H with 12 logical CPUs, Python 3.13.16 and Redis 8.0.5. Redis used loopback. Numerical libraries and boosters were configured for single-threaded execution.
+
+A single client issues requests in a closed loop. $K\in\{1,100\}$ is the number of resident logical streams with independent state, not the number of concurrent requests or distinct assets. Stream $j$ uses a contiguous segment of the series starting at $jL$ with $L=W+\lceil 5200/K\rceil$, so segments do not overlap. Each stream first receives $W$ fill requests; 200 round-robin warm-up requests follow and are excluded; the next 5,000 requests are measured. Within a repeat, A, B1 and B2 receive the same request sequence, stream identifiers and offsets, use freshly prefixed keys, and run in an order drawn from a seeded permutation. Each $(\text{environment},K)$ cell has five repeats. Because the segmentation changes with $K$, results are not compared across $K$ as a scaling law.
+
+We repeated the design with logistic regression, random forest and XGBoost, permuting model order by seed. Cloud 2 used a fresh container of the same type. Laptop A and Laptop B used the same laptop on 11 and 12 October 2026. These three runs used the original input. Shared used a Linux host with an AMD EPYC 9V74, an eight-CPU quota and Redis 6.2.14, alongside other work. Its November 2025 series contained 2,437,999 rows. Only the first 5,230 or 8,200 rows entered the respective schedules. Both host and input changed in this run. Each additional run used a dedicated Redis instance with persistence disabled and recorded 450,000 timed requests.
+
+\subsection*{Analysis and checks}
+For each path and repeat we computed the median (P50) and 99th percentile (P99) by linear interpolation (type 7 \cite{hf}). We summarise P50 by the mean paired difference B1 minus A. The archived protocol emphasised P99. The emphasis on P50 in this reanalysis is retrospective. For P99 we report the median of five within-repeat B1/A ratios. Ratios above one favour A. A coefficient of variation (sample standard deviation divided by mean) above 0.25 for B2 P99 flags a noisy condition. We retain these observations. Under the original decision rule, ratios at or below 1.10 or disagreements between environments limit claims of benefit. Requests are serially dependent and each repeat has only about 50 observations in its upper one percent. We report descriptive summaries without treating requests as independent replications.
+
+\paragraph{Label agreement} For each model family, Stage 1 probabilities are computed over the full series without inspecting labels, and the first 1,000-row window starting at a multiple of 100 in which at least 20\% of rows open the gate is selected. A, B1 and B2 process the window once with separate state, and their predicted labels are compared tick by tick in both environments. The windows are chosen to exercise Stage~2; their gate rates are not representative of the series.
+\paragraph{Window length} In the cloud environment, $W\in\{10,30,60,120\}$ is varied with $K=1$, XGBoost and five repeats, with the client restricted to two cores. When $W$ changes, the fill length and the scheduled row offsets also change, so we interpret the state interval separately and avoid causal claims about total latency across window lengths.
+\paragraph{Key memory} Without inference, the series is written through the same Lua writer into one key for each $W\in\{10,30,60,120\}$, and Redis \texttt{MEMORY USAGE} (with \texttt{SAMPLES 0}), list length and encoding are recorded after $N\in\{W,1000,5000,10000,20000\}$ updates, five times each.
+
+For the sweep we averaged the state interval within each repeat and then across repeats. We fitted an exploratory unweighted straight line to the four differences between B1 and A. No measurement was made at zero window length.
+
+\section*{Results}
+\subsection*{Typical latency and the tail}
+In the original four conditions, all 20 paired repeats favoured A at P50 (Table~\ref{tab:main}). With one stream, the median P99 ratio was 1.28 in the cloud and 0.89 on the laptop. Only two of five laptop repeats favoured A. With 100 resident streams, four of five repeats favoured A in each environment. In the separate label check, the three models across two environments yielded zero mismatches in 12,000 comparisons against A. This establishes agreement on the selected rows only.
+
+Across the four additional runs, A had lower P50 in all 120 pairs. Mean paired differences ranged from 0.142 to 0.434 ms. Nine of 24 additional conditions exceeded the B2 noise threshold, including seven of the 12 laptop conditions. In Cloud 2 with 100 streams, the P99 ratio was 1.49 for logistic regression, 1.21 for XGBoost and 0.94 for random forest. The three conditions passed the noise check. A median improvement therefore need not imply a tail improvement even on the same host and input.
+
+\begin{table}[p]
+\centering\singlespacing\small
+\caption{Request latency at window length 30. A and B1 are means of five repeat medians in ms. The difference uses unrounded values. Ratio is the median paired P99 ratio. Wins count P99 ratios above one out of five. CV is the coefficient of variation of B2 P99. An asterisk marks CV above 0.25. The first four rows are the original comparison.}\label{tab:main}
+\begin{tabular}{llrrrrrrr}\toprule
+Run & Model & $K$ & A & B1 & B1$-$A & Ratio & Wins & CV\\\midrule
+\csname @@input\endcsname results.tex
+\bottomrule\end{tabular}
+\end{table}
+
+\subsection*{Window length and state access}
+The mean state interval rose by 0.019 ms for A and 0.227 ms for B1 between the smallest and largest windows (Table~\ref{tab:sweep}). The fitted gap in milliseconds was $0.1588 + 0.001866W$. The intercept was 73.1\% of the observed 0.2173 ms gap at $W=30$. This ratio depends on the linear approximation and extrapolation outside the observed range. The P99 ratio did not increase monotonically.
+
+\begin{table}[ht]
+\centering\singlespacing\small
+\caption{Cloud sweep with one stream. A, B1 and gap are mean state intervals and their difference in ms. Ratio refers to total request P99. Bytes refer to one Redis key in a separate memory check. Differences precede rounding.}\label{tab:sweep}
+\begin{tabular}{rrrrrr}\toprule
+$W$ & A & B1 & Gap & Ratio & Bytes\\\midrule
+\csname @@input\endcsname sweep.tex
+\bottomrule\end{tabular}
+\end{table}
+
+At fixed $W$, key size was identical at all five checkpoints in each of five repeats through 20,000 updates. The list retained $W$ entries. Its vector payload is $24W$ bytes when full, excluding Redis overhead. Both paths store this list. Maintaining $K$ full windows requires $24KW$ payload bytes.
+
+\section*{Discussion}
+The most reproducible observation was the difference in median latency when the service kept the same external write. In contrast, the direction at P99 depended on the workload and measurement occasion. The original laptop result illustrates why a service with a tail deadline needs to measure that deadline directly.
+
+The positive fitted intercept is consistent with work that varies little with window size. It cannot be assigned to a network round trip. Command handling, transfer, allocation and decoding all enter the same contrast. A follow-up could retrieve only the newest entry with the same list command and decoder, then compare that path with full retrieval at equal command counts. An atomic update returning the newest entry could separately test a single-command design. Neither control was measured here.
+
+The result has a narrow operational scope. A model that consumes a sequence cannot discard it. A client that must observe another writer's latest update may also require a read. The experiment did not test concurrent writers, remote Redis, failure recovery, persistence guarantees or sharing across consumers. The single client cannot establish throughput under load. Host configuration, scheduling and the fraction of requests reaching Stage 2 can all affect latency. Replaying one asset with frozen models limits transfer to other input distributions.
+
+\section*{Conclusion}
+When the classifier already had its input, omitting a separate retrieval of the stored window reduced median request latency across all tested schedules at $W=30$. The state-access gap grew with window length. The tail results support checking each deployment separately.
+
+\section*{Supporting information}
+\textbf{S1 File. Workload provenance and repeat-level measurements.}
+Feature definitions, temporal overlap, threshold indexing, and all 140 paired repeats underlying Table~\ref{tab:main}.
+
+\singlespacing
+\section*{Data availability}
+The frozen implementation, models and original records are in \url{https://github.com/swk99/dash-bound-state/tree/53353760db37921a8da5e231169d9dcec3027cff}.
+The two replay inputs, additional runs, analysis scripts and derived tables are in \url{https://github.com/swk99/dash-jss/tree/04e718ba00baecb0cfe5a3e190d83d5e3f436d00/revision-2026-10}. The local export used to reconstruct training is separate from the public replay inputs. Reanalysis of the latency tables uses the archived measurements and requires no retraining.
+
+\section*{Declaration of competing interest}
+The authors declare that they have no known competing financial interests or personal relationships that could have appeared to influence the work reported in this paper.
+
+\section*{Funding}
+This research did not receive any specific grant from funding agencies in the public, commercial, or not-for-profit sectors.
+
+\section*{Use of artificial intelligence}
+Claude (Anthropic) and ChatGPT (OpenAI) assisted with scripting, analysis of archived records and manuscript preparation. Claude executed the additional cloud-container run (Cloud 2) in its sandbox using the supplied inputs and frozen code. ChatGPT assisted with restructuring the article and generating tables from archived repeat summaries.
+
+\begin{thebibliography}{9}
+\singlespacing
+\bibitem{flink} Carbone P, Katsifodimos A, Ewen S, Markl V, Haridi S, Tzoumas K. Apache Flink: stream and batch processing in a single engine. IEEE Data Eng Bull. 2015;38(4):28--38.
+\bibitem{dataflow} Akidau T, Bradshaw R, Chambers C, Chernyak S, Fern\'andez-Moctezuma RJ, Lax R, et al. The Dataflow model: a practical approach to balancing correctness, latency, and cost in massive-scale, unbounded, out-of-order data processing. Proc VLDB Endow. 2015;8:1792--1803.
+\bibitem{clipper} Crankshaw D, Wang X, Zhou G, Franklin MJ, Gonzalez JE, Stoica I. Clipper: a low-latency online prediction serving system. In: 14th USENIX Symposium on Networked Systems Design and Implementation. 2017. pp. 613--627.
+\bibitem{tail} Dean J, Barroso LA. The tail at scale. Commun ACM. 2013;56(2):74--80.
+\bibitem{theodolite} Henning S, Hasselbring W. Theodolite: scalability benchmarking of distributed stream processing engines in microservice architectures. Big Data Res. 2021;25:100209.
+\bibitem{hf} Hyndman RJ, Fan Y. Sample quantiles in statistical packages. Am Stat. 1996;50(4):361--365.
+\end{thebibliography}
+\end{document}
