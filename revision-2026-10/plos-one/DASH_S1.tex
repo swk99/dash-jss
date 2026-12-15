@@ -1,0 +1,28 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[margin=23mm]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern,booktabs,amsmath,xurl}
+\usepackage[hidelinks]{hyperref}
+\setlength{\parskip}{5pt}
+\setlength{\parindent}{0pt}
+\begin{document}
+{\large\bfseries S1 File. Workload provenance and repeat-level measurements\par}
+The latency cost of redundant window retrieval in streaming inference with Redis\\
+Seonwoo Kim and V. L. Raju Chinthalapati
+\section*{Input and model provenance}
+Each row represents one second with trades. For that second, let $V_t$ denote the total traded volume, $C_t$ the trade count, $P_t$ the volume-weighted average price and $D_t$ buyer-initiated volume minus seller-initiated volume. Row indices skip empty seconds. With $\epsilon=10^{-9}$, the stored vector contains, in order,
+\[
+r_t=\log(P_t/P_{t-1}),\quad \sqrt{v_t+\epsilon},\quad D_t,\quad
+D_t/(V_t+\epsilon),\quad V_t/(\bar V_t+\epsilon),\quad C_t .
+\]
+Here $v_t=0.94v_{t-1}+0.06r_t^2$ with $v_1=r_1^2$. The volume average uses 60 populated rows. This upstream window is independent of the Redis list length. The forward return used for training sums the next 30 populated returns. The positive and negative shock cutoffs are $\pm2\sqrt{30}\sqrt{v_t+\epsilon}$. Forward labels are excluded from the timed input.
+
+The archived reconstruction used the last 230,000 rows of a separate 233-file export. Dropping the last 30 left 229,970 labelled rows. The chronological partition comprised 183,946 training rows, a 30-row gap and 45,994 validation rows. The gap separates the last training outcome from validation. The historical evaluation script instead used a 70/15/15 split. All 34,436 rows reported there as test data fell within the validation period used for tuning. Those metrics cannot estimate out-of-sample performance.
+
+The threshold search paired threshold $i$ with precision and recall at $i+1$ rather than $i$. A corrected search would use the first $n$ precision and recall entries for $n$ thresholds. The archived runs use the stored thresholds throughout. This report neither refits models nor changes their operating points. The split follows the archived reconstruction. This reanalysis did not retrain models on the local export.
+
+\section*{Reading the tables}
+Each table covers one measurement occasion. Runs 0--4 use 5,000 timed requests per path. A uses the local vector after updating Redis. B1 also reads the window. B2 is the in-process reference. The ratio is P99(B1)/P99(A) before rounding. $K$ counts resident streams. The first two tables correspond to the original comparison. The next four correspond to the additional runs. Values come from the archived per-repeat CSV files identified in the article.
+\clearpage
+\input{repeats}
+\end{document}
