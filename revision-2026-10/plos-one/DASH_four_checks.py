@@ -153,10 +153,9 @@ def run_path(client,scripts,name,x,params,k,w,warm,count,prefix):
             start = clock()
             feat = x[idx]
             if name=="B2":
-                window = x[idx-w+1:idx+1]
-                _ = (window-window.mean(0))/(window.std(0)+1e-9)
-                _ = np.diff(window,axis=0)
-                current = window[-1]
+                # Local current-vector reference: same prediction, no unused work.
+                # Precomputed features; this does not measure feature recomputation.
+                current = feat
             else:
                 reply = scripts[int(name=="B4")](keys=[key],args=[feat.tobytes(),w])
                 if name=="A":
@@ -183,6 +182,21 @@ def run_path(client,scripts,name,x,params,k,w,warm,count,prefix):
             client.delete(*keys)
 
 
+def paired_ci(values, seed=20261217):
+    """Percentile bootstrap of the mean across paired repeats, not requests.
+    Conditional on this host/session/workload; no multiple-comparison correction.
+    Pilot repeats are insufficient for inference and return missing bounds.
+    """
+    values = np.asarray(values, dtype=float)
+    require(np.isfinite(values).all(), "Nonfinite contrast")
+    if len(values) < 10:
+        return None, None
+    rng = np.random.default_rng(seed)
+    draws = rng.choice(values, size=(10000, len(values)), replace=True).mean(axis=1)
+    lo, hi = np.quantile(draws, [.025, .975])
+    return float(lo), float(hi)
+
+
 def summarise(out,reps,count):
     data = []
     for f in sorted((out/"raw").glob("*.parquet")):
@@ -203,9 +217,14 @@ def summarise(out,reps,count):
         for a,b in [("B1","A"),("B3","A"),("B1","B3"),("B3","B4"),("B4","A")]:
             diff = m.p50[a]-m.p50[b]
             tail = m.p99[a]/m.p99[b]
+            state_diff = m.state[a]-m.state[b]
+            p50_lo,p50_hi = paired_ci(diff)
+            state_lo,state_hi = paired_ci(state_diff)
             rows.append(dict(W=w,K=k,contrast=f"{a}-{b}",pairs=len(diff),
                 mean_p50_gap_ms=diff.mean(),median_p50_gap_ms=diff.median(),
-                mean_state_gap_ms=(m.state[a]-m.state[b]).mean(),
+                mean_state_gap_ms=state_diff.mean(),
+                mean_p50_gap_ci95_low_ms=p50_lo,mean_p50_gap_ci95_high_ms=p50_hi,
+                mean_state_gap_ci95_low_ms=state_lo,mean_state_gap_ci95_high_ms=state_hi,
                 median_p99_ratio=tail.median(),positive_p50_pairs=int((diff>0).sum()),
                 positive_p99_pairs=int((tail>1).sum()),B2_p99_cv=cv,noisy=cv>.25))
     pd.DataFrame(rows).to_csv(out/"contrasts.csv",index=False)
@@ -238,6 +257,12 @@ def main():
             plan.append([rep,w,k,order])
     meta = dict(mode="prepare" if args.prepare_only else "pilot" if args.pilot else "full",
         label=args.host_label,seed=args.seed,warmup=warm,measured=count,repeats=reps,
+        protocol_version="2-local-current-reference",
+        B2="Local current-vector NumPy inference; no feature recomputation or Redis.",
+        confidence_intervals="10000 paired-repeat percentile bootstrap draws of mean gaps; "
+            "95% pointwise, conditional on host/session/workload; omitted below 10 repeats. "
+            "Repeated timings are not independent datasets. P99 remains descriptive.",
+        validation_status="Revision requires author-run pilot; not executed by assistant.",
         platform=platform.platform(),python=sys.version,cpu_count=os.cpu_count(),
         versions={a:version(a) for a in ("numpy","pandas","pyarrow","scikit-learn","redis")},
         script_sha256=sha(Path(__file__)),input_manifest=EXPECTED,plan=plan,
